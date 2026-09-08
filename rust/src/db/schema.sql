@@ -30,6 +30,13 @@ CREATE TABLE IF NOT EXISTS beatmaps (
     overall_difficulty REAL
 );
 
+CREATE TABLE IF NOT EXISTS song_folders (
+    id INTEGER PRIMARY KEY,
+    folder TEXT UNIQUE,
+    hash TEXT NOT NULL,
+    last_modified INTEGER
+);
+
 CREATE INDEX IF NOT EXISTS idx_beatmaps_set_id ON beatmaps(set_id);
 CREATE INDEX IF NOT EXISTS idx_beatmapsets_external_id ON beatmapsets(external_id);
 
