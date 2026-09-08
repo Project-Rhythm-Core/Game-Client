@@ -11,10 +11,22 @@ grow_horizontal = 2
 grow_vertical = 2
 script = ExtResource("1_pgp6x")
 
-[node name="ItemList" type="ItemList" parent="." unique_id=300561122]
+[node name="SongList" type="ItemList" parent="." unique_id=300561122]
 layout_mode = 1
 anchors_preset = 15
 anchor_right = 1.0
 anchor_bottom = 1.0
+offset_left = 640.0
+offset_top = 101.0
 grow_horizontal = 2
 grow_vertical = 2
+
+[node name="ShortcutContainer" type="HBoxContainer" parent="." unique_id=266085329]
+layout_mode = 0
+offset_right = 1279.0
+offset_bottom = 100.0
+
+[node name="ColorRect" type="ColorRect" parent="ShortcutContainer" unique_id=834279338]
+layout_mode = 2
+size_flags_horizontal = 3
+color = Color(0.79396397, 0.35400885, 0.9163291, 1)

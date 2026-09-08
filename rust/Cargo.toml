@@ -9,3 +9,4 @@ crate-type = ["cdylib"]
 [dependencies]
 godot = "0.5.5"
 rosu-map = "0.2.1"
+rusqlite = "0.40.2"

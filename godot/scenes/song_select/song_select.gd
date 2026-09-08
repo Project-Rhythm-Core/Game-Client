@@ -1,6 +1,6 @@
 extends Control
 
-@onready var item_list: ItemList = $ItemList
+@onready var item_list: ItemList = $SongList
 
 var _chart_paths: Array[String] = []
 

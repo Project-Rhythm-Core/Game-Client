@@ -1,6 +1,7 @@
 use godot::prelude::*;
 
 pub mod parser;
+pub mod db;
 struct MyExtension;
 
 #[gdextension]
