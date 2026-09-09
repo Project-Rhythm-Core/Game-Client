@@ -21,20 +21,21 @@ CREATE TABLE IF NOT EXISTS beatmapsets (
 CREATE TABLE IF NOT EXISTS beatmaps (
     id INTEGER PRIMARY KEY,
     set_id INTEGER NOT NULL REFERENCES beatmapsets(id),
-    file_hash TEXT UNIQUE,
     file_path TEXT NOT NULL,
+    last_modified INTEGER NOT NULL,
     version TEXT,
     key_count INTEGER NOT NULL,
     difficulty_value REAL,
     hp_drain_rate REAL,
-    overall_difficulty REAL
+    overall_difficulty REAL,
+    note_count INTEGER,
+    ln_count INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS song_folders (
     id INTEGER PRIMARY KEY,
     folder TEXT UNIQUE,
-    hash TEXT NOT NULL,
-    last_modified INTEGER
+    hash TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_beatmaps_set_id ON beatmaps(set_id);
