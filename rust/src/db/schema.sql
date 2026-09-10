@@ -2,27 +2,21 @@ BEGIN;
 
 CREATE TABLE IF NOT EXISTS beatmapsets (
     id INTEGER PRIMARY KEY,
-    external_id TEXT UNIQUE NOT NULL,
     format TEXT NOT NULL,
+    folder_path TEXT UNIQUE NOT NULL,
     title TEXT,
-    title_unicode TEXT,
     artist TEXT,
-    artist_unicode TEXT,
     creator TEXT,
-    source TEXT,
-    tags TEXT,
-    background_image TEXT,
-    audio_filename TEXT,
-    folder_path TEXT NOT NULL,
-    beatmap_set_id INTEGER,
-    preview_time INTEGER
+    last_modified INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS beatmaps (
     id INTEGER PRIMARY KEY,
     set_id INTEGER NOT NULL REFERENCES beatmapsets(id),
-    file_path TEXT NOT NULL,
+    file_path TEXT UNIQUE NOT NULL,
     last_modified INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    artist TEXT NOT NULL,
     version TEXT,
     key_count INTEGER NOT NULL,
     difficulty_value REAL,
@@ -34,11 +28,11 @@ CREATE TABLE IF NOT EXISTS beatmaps (
 
 CREATE TABLE IF NOT EXISTS song_folders (
     id INTEGER PRIMARY KEY,
-    folder TEXT UNIQUE,
-    hash TEXT NOT NULL
+    folder_path TEXT UNIQUE,
+    last_modified INTEGER NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_beatmaps_set_id ON beatmaps(set_id);
-CREATE INDEX IF NOT EXISTS idx_beatmapsets_external_id ON beatmapsets(external_id);
+CREATE INDEX IF NOT EXISTS idx_beatmapsets_folder_path ON beatmapsets(folder_path);
 
 COMMIT;

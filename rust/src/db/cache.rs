@@ -1,12 +1,12 @@
 use godot::global::godot_print;
 use rusqlite::Connection;
 
-pub fn update_folder_cache(conn: &Connection, folder: &str, hash: String) {
+pub fn update_song_folder_cache(conn: &Connection, folder_str: &str, last_modified: i64) {
     let result = conn.execute(
-        "INSERT INTO song_folders (folder, hash, last_modified)
-            VALUES (?1, ?2, ?3)
-            ON CONFLICT(folder) DO UPDATE SET hash = ?2",
-        rusqlite::params![folder, hash]
+        "INSERT INTO song_folders (folder_path, last_modified)
+            VALUES (?1, ?2)
+            ON CONFLICT(folder_path) DO UPDATE SET last_modified = ?2",
+        rusqlite::params![folder_str, last_modified]
     );
 
     if let Err(e) = result {
@@ -14,10 +14,31 @@ pub fn update_folder_cache(conn: &Connection, folder: &str, hash: String) {
     }
 }
 
-pub fn get_song_folder_cache(conn: &Connection, folder: &str) -> Option<String> {
-    conn.query_row("SELECT hash FROM song_folders WHERE folder = ?1",
+pub fn get_song_folder_cache_last_modified(conn: &Connection, folder: &str) -> Option<i64> {
+    conn.query_row("SELECT last_modified FROM song_folders WHERE folder_path = ?1",
         [folder],
         |row| row.get(0)
     )
     .ok()
+}
+
+pub fn get_beatmapsets_cache_last_modified(conn: &Connection, folder_str: &str) -> Option<i64> {
+    conn.query_row("SELECT last_modified FROM beatmapsets WHERE folder_path = ?1",
+        [folder_str],
+        |row| row.get(0)
+    )
+    .ok()
+}
+
+pub fn update_beatmapsets_cache(conn: &Connection, folder_str: &str, last_modified: i64, format: &str) {
+    let result = conn.execute(
+        "INSERT INTO beatmapsets (folder_path, last_modified, format)
+            VALUES (?1, ?2, ?3)
+            ON CONFLICT(folder_path) DO UPDATE SET last_modified = ?2",
+        rusqlite::params![folder_str, last_modified, format]
+    );
+
+    if let Err(e) = result {
+        godot_print!("Error updating beatmapsets: {:?}", e);
+    }
 }

@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{path::PathBuf, time::SystemTime};
 
 use godot::global::godot_print;
 use rusqlite::Connection;
@@ -20,15 +20,20 @@ pub fn level_1_check(conn: &Connection, path: &PathBuf) {
 
             let folder_path = entry.path();
             let folder_str = folder_path.to_string_lossy().to_string();
-            let folder_hash = super::utilities::hash_folder_names(&folder_path);
+            let mtime = match std::fs::metadata(&folder_path).and_then(|m| m.modified()) {
+                Ok(modified) => super::utilities::to_unix_timestamp(modified),
+                Err(_) => {
+                    continue;
+                }
+            };
 
-            let needs_update = match super::cache::get_song_folder_cache(conn, &folder_str) {
+            let needs_update = match super::cache::get_song_folder_cache_last_modified(conn, &folder_str) {
                 None => {
                     godot_print!("New folder, require scan");
                     true
                 }
-                Some(old_hash) if old_hash != folder_hash => {
-                    godot_print!("Changes detected (hash), next level check required...");
+                Some(old_time) if old_time != mtime => {
+                    godot_print!("Changes detected (mtime), next level check required...");
                     true
                 }
                 Some(_) => {
@@ -37,23 +42,51 @@ pub fn level_1_check(conn: &Connection, path: &PathBuf) {
                 }
             };   
 
-            if needs_update { super::cache::update_folder_cache(conn, &folder_str, folder_hash); }  
+            if needs_update { super::cache::update_song_folder_cache(conn, &folder_str, mtime); }  
 
-            level_2_check(conn, folder_path);
+            level_2_check(conn, folder_path, name);
         }
     }
 }
 
-pub fn level_2_check(conn: &Connection, path: PathBuf) {
+// LEVEL 2: check set folders for quick changes
+pub fn level_2_check(conn: &Connection, path: PathBuf, format: String) {
     if let Ok(entries) = std::fs::read_dir(path) {
         for entry in entries.flatten() {
-
+            
             let name = entry.file_name().to_string_lossy().to_string();
             let is_valid = entry.path().is_dir();
-
+            
             if !is_valid { continue; }
-
+            
             godot_print!("Checking folder {}", name);
+
+            let folder_path = entry.path();
+            let folder_str = folder_path.to_string_lossy().to_string();
+            let mtime = match std::fs::metadata(&folder_path).and_then(|m| m.modified()) {
+                Ok(modified) => super::utilities::to_unix_timestamp(modified),
+                Err(_) => {
+                    continue;
+                }
+            };
+
+            let needs_update = match super::cache::get_beatmapsets_cache_last_modified(conn, &folder_str) {
+                None => {
+                    godot_print!("New folder, require scan");
+                    true
+                }
+                Some(old_time) if old_time != mtime => {
+                    godot_print!("Changes detected (mtime), next level check required...");
+                    true
+                }
+                Some(_) => {
+                    godot_print!("No changes detected, no update required");
+                    false
+                }
+            };
+
+            if needs_update { super::cache::update_beatmapsets_cache(conn, &folder_str, mtime, &format); }  
+
         }
     }
 }
