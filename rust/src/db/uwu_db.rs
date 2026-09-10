@@ -52,6 +52,7 @@ impl UwuDb {
         };
 
         scanner::level_1_check(conn ,&songs_path);
+        scanner::cleanup_orphans(conn);
         true
     } 
 }

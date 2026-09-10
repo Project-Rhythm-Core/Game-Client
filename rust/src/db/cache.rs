@@ -42,3 +42,29 @@ pub fn update_beatmapsets_cache(conn: &Connection, folder_str: &str, last_modifi
         godot_print!("Error updating beatmapsets: {:?}", e);
     }
 }
+
+pub fn get_beatmapsets_paths(conn: &Connection) -> Result<Vec<String>, rusqlite::Error> {
+    let mut stmt = conn.prepare("SELECT folder_path FROM beatmapsets")?;
+    let mut rows = stmt.query([])?;
+
+    let mut paths = Vec::new();
+
+    while let Some(row) = rows.next()? {
+        paths.push(row.get(0)?);
+    }
+
+    Ok(paths)
+}
+
+pub fn remove_beatmapset(conn: &Connection, folder_path: String) {
+    let result = conn.execute(
+        "DELETE FROM beatmapsets WHERE folder_path = ?1",
+        [&folder_path]
+    );
+
+    if let Err(e) = result {
+        godot_print!("Error deleting beatmapset: {:?}", e);
+    }
+
+    godot_print!("Removed beatmapset {folder_path}");
+}
