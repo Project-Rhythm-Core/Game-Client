@@ -49,7 +49,7 @@ pub fn level_1_check(conn: &Connection, path: &PathBuf) {
     }
 }
 
-// LEVEL 2: check set folders for quick changes
+// LEVEL 2: check beatmapsets folders for quick changes
 pub fn level_2_check(conn: &Connection, path: PathBuf, format: String) {
     if let Ok(entries) = std::fs::read_dir(path) {
         for entry in entries.flatten() {
@@ -87,10 +87,53 @@ pub fn level_2_check(conn: &Connection, path: PathBuf, format: String) {
 
             if needs_update { 
                 super::cache::update_beatmapsets_cache(conn, &folder_str, mtime, &format);
+                level_3_check(conn, folder_path);
             }  
 
         }
     }
+}
+
+// LEVEL 3: check beatmapsets files for quick changes
+pub fn level_3_check(conn: &Connection, path: PathBuf) {
+    godot_print!("Checking {:?} files", path);
+
+    if let Ok(entries) = std::fs::read_dir(&path) {
+        for entry in entries.flatten() {
+
+            let is_valid = entry.path().is_file();
+
+            if !is_valid { continue; }
+
+            let file_path = entry.path();
+            let file_str = entry.path().to_string_lossy().to_string();
+            let mtime: i64 = match std::fs::metadata(&file_path).and_then(|m| m.modified()) {
+                Ok(modified) => super::utilities::to_unix_timestamp(modified),
+                Err(_) => {
+                    continue;
+                }
+            };
+
+            let needs_update = match super::cache::get_beatmap_last_modified(conn, &file_str) {
+                None => {
+                    godot_print!("New file");
+                    true
+                }
+                Some(old_time) if old_time != mtime => {
+                    godot_print!("Changes detected");
+                    true
+                }
+                Some(_) => {
+                    godot_print!("No changes detected");
+                    false
+                }
+            };
+
+            if needs_update {
+                super::cache::update_beatmap_cache(conn, &file_str, mtime);
+            }
+        }
+    };
 }
 
 pub fn cleanup_orphans(conn: &Connection) {

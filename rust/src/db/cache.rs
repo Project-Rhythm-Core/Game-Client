@@ -68,3 +68,25 @@ pub fn remove_beatmapset(conn: &Connection, folder_path: String) {
 
     godot_print!("Removed beatmapset {folder_path}");
 }
+
+pub fn get_beatmap_last_modified(conn: &Connection, file_path: &str) -> Option<i64> {
+    conn.query_row(
+        "SELECT last_modified FROM beatmaps WHERE file_path = ?1",
+        [file_path],
+        |row| row.get(0)
+    )
+    .ok()
+}
+
+pub fn update_beatmap_cache(conn: &Connection, file_path: &str, last_modified: i64) {
+    let result = conn.execute(
+        "INSERT INTO beatmaps (file_path, last_modified)
+            VALUES (?1, ?2)
+            ON CONFLICT(folder_path) DO UPDATE set last_modified = ?2",
+        rusqlite::params![file_path, last_modified]
+    );
+
+    if let Err(e) = result {
+        godot_print!("Error updating beatmap: {:?}", e);
+    }
+}
