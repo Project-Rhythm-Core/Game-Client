@@ -1,10 +1,17 @@
-use evdev::{Device, KeyCode, RelativeAxisCode, AbsoluteAxisCode};
+use evdev::Device;
 
+#[derive(Debug)]
+enum DeviceType {
+    Keyboard,
+    Mouse,
+    Controller,
+    GenericInputDevice
+}
 #[derive(Debug)]
 struct DeviceInfo {
     name: String,
     path: String,
-    device_type: String,
+    device_types: Vec<DeviceType>,
 }
 
 fn main() {
@@ -13,18 +20,7 @@ fn main() {
     let devices = detect_valid_devices();
 
     println!("Dispositivos válidos detectados: {:#?}", devices);
-
-    // let supported_events = Device::supported_keys(&device)
-    //     .map_or(false, 
-    //             |keys| keys.contains(evdev::KeyCode::KEY_ENTER));
-
-    // let unique_name = device.name().expect("fallo al obtener el nombre unico");
-
-    // println!("Nombre único del dispositivo: {}", unique_name);
-    
-    // println!("El dispositivo soporta la tecla ENTER: {}", supported_events);
 }
-
 fn detect_valid_devices() -> Vec<DeviceInfo> {
 
     let mut devices: Vec<DeviceInfo> = Vec::new();
@@ -32,84 +28,62 @@ fn detect_valid_devices() -> Vec<DeviceInfo> {
     // Linux detection
     #[cfg(target_os = "linux")] {
 
+        let mut enumerator = match udev::Enumerator::new() {
+            Ok(enumerator) => enumerator,
+            Err(e) => {
+                panic!("Error al crear el enumerador de dispositivos: {}", e);
+            }
+        };
 
-        let max_number_events = match std::process::Command::new("ls")
-            .arg("/dev/input")
-            .output() {
-                Ok(output) => {
-                    match str::from_utf8(&output.stdout) {
-                        Ok(s) => {
-                            s.split_whitespace()
-                            .filter(|e| e.starts_with("event"))
-                            .count()
-                        }
-                        Err(_) => {
-                            panic!("fallo al convertir la salida del comando ls a UTF-8");
-                        }
-                    }
-                }
+        enumerator.match_subsystem("input").expect("failed to match subsystem");
+        enumerator.match_sysname("event*").expect("failed to match sysname");
+
+        for dev in enumerator.scan_devices().expect("error sanning devices") {
+            let Some(path) = dev.devnode() else { continue };
+
+            let name = match Device::open(path) {
+                Ok(d) => d.name().unwrap_or_else(|| "unknown").to_string(),
                 Err(_) => {
-                    panic!("fallo al ejecutar el comando ls");
-                }
-            };
-
-        println!("Dispositivos detectados: {:?}", max_number_events);
-
-        for device_number in 0..max_number_events {
-
-            let device = match Device::open(format!("/dev/input/event{}", device_number)) {
-                Ok(d) => d,
-                Err(_) => {
-                    println!("No se pudo abrir el dispositivo en la ruta: /dev/input/event{}", device_number);
+                    eprintln!("No se pudo abrir el dispositivo en la ruta: {:?}", path);
                     continue;
                 }
             };
 
+            let is_keyboard = dev.property_value("ID_INPUT_KEYBOARD").is_some();
+            let is_mouse = dev.property_value("ID_INPUT_MOUSE").is_some();
+            let is_gamepad = dev.property_value("ID_INPUT_JOYSTICK").is_some();
+            let has_keys = dev.property_value("ID_INPUT_KEY").is_some();
 
-            // Detectar si el dispositivo es un teclado
-            let is_keyboard = device
-                .supported_keys()
-                .map_or(
-                    false,
-                    |keys| (1..32).all(
-                        |code| keys.contains(KeyCode::new(code))
-                    )
-                );
-            
-            // Detectar si el dispositivo es un mouse
-            let is_mouse = device
-                .supported_relative_axes()
-                .map_or(
-                    false,
-                    |axes| axes.contains(RelativeAxisCode::REL_WHEEL)
-                );
+            let mut dev_types = Vec::new();
 
-            // Detectar si el dispositivo es un control
-            let is_controller = device
-                .supported_absolute_axes()
-                .map_or(false,
-                    |axes| axes.contains(AbsoluteAxisCode::ABS_X));
-
-            let device_type =  if is_keyboard {
-                "keyboard"
-            } else if is_mouse {
-                "mouse"
-            } else if is_controller {
-                "controller"
-            } else {
-                "unknown"
-            };
-
-            let device_info = DeviceInfo {
-                name: device.name().unwrap_or("unknown").to_string(),
-                path: format!("/dev/input/event{}", device_number),
-                device_type: device_type.to_string(),
-            };
-
-            if device_type != "unknown" {
-                devices.push(device_info);
+            if is_keyboard {
+                dev_types.push(DeviceType::Keyboard);
             }
-        };
+
+            if is_mouse {
+                dev_types.push(DeviceType::Mouse);
+            }
+
+            if is_gamepad {
+                dev_types.push(DeviceType::Controller);
+            }
+
+            if has_keys {
+                dev_types.push(DeviceType::GenericInputDevice);
+            }
+
+            if dev_types.is_empty() {
+                continue;
+            }
+            
+            let device_info = DeviceInfo {
+                name: name,
+                path: path.to_string_lossy().to_string(),
+                device_types: dev_types,
+            };
+        
+            devices.push(device_info);
+        }
     }
 
     devices
