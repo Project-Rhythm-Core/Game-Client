@@ -8,7 +8,6 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 cpal = "0.18.2"
-evdev = "0.13.2"
 godot = "0.5.6"
 rosu-map = "0.2.1"
 rusqlite = "0.40.2"
@@ -16,6 +15,11 @@ twox-hash = "2.1.4"
 walkdir = "2.5.0"
 rubato = "5.1.0"
 symphonia = { version = "0.6.1", features = ["all"]}
+
+[target.'cfg(target_os = "linux")'.dependencies]
+evdev = "0.13.2"
+udev = "0.9.3"
+
 
 [profile.dev.package."*"]
 opt-level = 3
