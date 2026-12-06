@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use evdev::{Device, KeyCode};
+use evdev::{Device, EventSummary, KeyCode};
 
 #[derive(Debug)]
 enum DeviceType {
@@ -22,8 +22,40 @@ fn main() {
 
     // Detectar primero los dispositivos que sirvan para vsrg
     let devices = detect_valid_devices();
-
     println!("Dispositivos válidos detectados: {:#?}", devices);
+
+    let mut device = match devices.first() {
+        Some(d) => match Device::open(&d.path) {
+            Ok(dev) => dev,
+            Err(e) => {
+                eprintln!("Error al abrir el dispositivo: {}", e);
+                return;
+            }
+        },
+        None => {
+            eprintln!("No se encontraron dispositivos válidos.");
+            return;
+        }
+    };
+    
+    let input_listener = std::thread::spawn(move || {
+        loop {
+            for event in device.fetch_events().unwrap() {
+                match event.destructure() {
+                    EventSummary::Key(ev, key_type, 1) => {
+                        println!("Tecla {:?} presionada {:?}", key_type.code(), ev);
+                    },
+                    EventSummary::Key(ev, key_type, 0) => {
+                        println!("Tecla {:?} liberada {:?}", key_type.code(), ev);
+                    },
+                    _ => println!("Evento de otro tipo: {:?}", event),
+                }
+            }
+        }
+    });
+
+    input_listener.join().unwrap();
+
 }
 fn detect_valid_devices() -> Vec<DeviceInfo> {
 
