@@ -243,28 +243,42 @@ fn handle_inputs(device: PhysicalDevice) {
     };
 
     println!("Escuchando durante {} s...", LEVEL_DURATION.as_secs());
-    let level_end = Instant::now() + LEVEL_DURATION;
+    let mut level_end = Instant::now() + LEVEL_DURATION;
+    let mut paused_at: Option<Instant> = None;
 
     loop {
-        // Esperamos un evento, pero como mucho hasta que acabe el "nivel"
-        let remaining = level_end.saturating_duration_since(Instant::now());
+        // En pausa: esperar sin límite (el nivel no avanza). Jugando: como mucho hasta level_end.
+        let result = match paused_at {
+            Some(_) => input.receiver.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            None => input.receiver.recv_timeout(level_end.saturating_duration_since(Instant::now())),
+        };
 
-        match input.receiver.recv_timeout(remaining) {
+        match result {
             Ok((node, event)) => match event.destructure() {
-                EventSummary::Key(_, key, 1) => {
+                EventSummary::Key(_, KeyCode::KEY_ESC, 1) => match paused_at.take() {
+                    // No estaba en pausa → empieza ahora
+                    None => {
+                        paused_at = Some(Instant::now());
+                        println!("Pausa");
+                    }
+                    // Estaba en pausa → retrasar el final lo que haya durado
+                    Some(start) => {
+                        let paused_for = start.elapsed();
+                        level_end += paused_for;
+                        println!("Reanudar (+{:.1} s)", paused_for.as_secs_f32());
+                    }
+                },
+
+                EventSummary::Key(_, key, 1) if paused_at.is_none() => {
                     println!("[nodo {node}] {key:?} presionada @ {:?}", event.timestamp())
                 }
-                EventSummary::Key(_, key, 0) => println!("[nodo {node}] {key:?} liberada"),
-                _ => {} // SYN_REPORT, autorrepetición (valor 2), ejes... de momento se ignoran
+                EventSummary::Key(_, key, 0) if paused_at.is_none() => {
+                    println!("[nodo {node}] {key:?} liberada")
+                }
+                _ => {}
             },
-            Err(RecvTimeoutError::Timeout) => {
-                println!("Fin del nivel");
-                break;
-            }
-            Err(RecvTimeoutError::Disconnected) => {
-                println!("El hilo de input se cerró por su cuenta");
-                break;
-            }
+            Err(RecvTimeoutError::Timeout) => { println!("Fin del nivel"); break; }
+            Err(RecvTimeoutError::Disconnected) => { println!("El hilo de input se cerró por su cuenta"); break; }
         }
     }
 
