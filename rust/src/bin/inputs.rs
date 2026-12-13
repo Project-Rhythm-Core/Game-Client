@@ -2,10 +2,12 @@ use std::collections::HashMap;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use evdev::{Device, EventSummary, InputEvent, KeyCode};
-use mio::{unix::SourceFd, Events, Interest, Poll, Token};
+use mio::{unix::SourceFd, Events, Interest, Poll, Token, Waker};
 use udev::Enumerator;
 
 #[derive(Debug)]
@@ -225,45 +227,108 @@ impl UdevCaps {
     }
 }
 
+/// Duración del "nivel" simulado: al acabar, se cierra el hilo de input
+/// como se haría al terminar la última nota de una canción.
+const LEVEL_DURATION: Duration = Duration::from_secs(15);
+
 fn handle_inputs(device: PhysicalDevice) {
 
-    // El hilo de input nos manda (id del nodo, evento) por este canal
-    let receiver = spawn_input_thread(device);
+    // Arrancamos el hilo de input. Mientras `input` exista, el hilo sigue vivo.
+    let input = match InputThread::spawn(device) {
+        Ok(input) => input,
+        Err(e) => {
+            eprintln!("No se pudo iniciar el hilo de input: {e}");
+            return;
+        }
+    };
 
-    // Este bucle termina cuando el hilo de input se cierra
-    for (node, event) in receiver {
-        match event.destructure() {
-            EventSummary::Key(_, key, 1) => {
-                println!("[nodo {node}] {key:?} presionada @ {:?}", event.timestamp())
+    println!("Escuchando durante {} s...", LEVEL_DURATION.as_secs());
+    let level_end = Instant::now() + LEVEL_DURATION;
+
+    loop {
+        // Esperamos un evento, pero como mucho hasta que acabe el "nivel"
+        let remaining = level_end.saturating_duration_since(Instant::now());
+
+        match input.receiver.recv_timeout(remaining) {
+            Ok((node, event)) => match event.destructure() {
+                EventSummary::Key(_, key, 1) => {
+                    println!("[nodo {node}] {key:?} presionada @ {:?}", event.timestamp())
+                }
+                EventSummary::Key(_, key, 0) => println!("[nodo {node}] {key:?} liberada"),
+                _ => {} // SYN_REPORT, autorrepetición (valor 2), ejes... de momento se ignoran
+            },
+            Err(RecvTimeoutError::Timeout) => {
+                println!("Fin del nivel");
+                break;
             }
-            EventSummary::Key(_, key, 0) => println!("[nodo {node}] {key:?} liberada"),
-            _ => {} // SYN_REPORT, autorrepetición (valor 2), ejes... de momento se ignoran
+            Err(RecvTimeoutError::Disconnected) => {
+                println!("El hilo de input se cerró por su cuenta");
+                break;
+            }
         }
     }
+
+    // Al soltar `input` se ejecuta su Drop: despierta al hilo con el Waker y espera a que acabe.
+    // Aquí lo hacemos explícito con drop(), pero pasaría igual al salir de la función.
+    drop(input);
+    println!("Hilo de input cerrado");
 }
 
 // ─── Hilo de input: UN hilo con epoll para todos los nodos + hotplug ────────────
 
-/// Token reservado para el socket del monitor de udev. Los nodos usan del 1 en adelante.
+/// Token reservado para el socket del monitor de udev.
 const UDEV_TOKEN: Token = Token(0);
+/// Token reservado para el Waker: si llega, nos piden cerrar el hilo.
+const STOP_TOKEN: Token = Token(1);
+/// Los nodos usan tokens a partir de aquí.
+const FIRST_NODE_TOKEN: usize = 2;
 
 /// Nodos abiertos ahora mismo: token de mio → (ruta, dispositivo evdev)
 type OpenNodes = HashMap<Token, (PathBuf, Device)>;
 
-fn spawn_input_thread(device: PhysicalDevice) -> Receiver<(usize, InputEvent)> {
-    let (sender, receiver) = mpsc::channel();
-
-    std::thread::spawn(move || {
-        if let Err(e) = input_loop(device, sender) {
-            eprintln!("El hilo de input terminó con error: {e}");
-        }
-    });
-
-    receiver
+/// Manejador del hilo de input. Mientras exista, el hilo sigue escuchando;
+/// al destruirse (Drop), lo cierra de forma limpia.
+struct InputThread {
+    /// Por aquí llegan los eventos: (id del nodo, evento)
+    receiver: Receiver<(usize, InputEvent)>,
+    /// Sirve para despertar el poll del hilo desde fuera y pedirle que cierre
+    waker: Waker,
+    /// Option para poder sacarlo con take() en el Drop (join() necesita el valor, no una referencia)
+    handle: Option<JoinHandle<()>>,
 }
 
-fn input_loop(device: PhysicalDevice, tx: Sender<(usize, InputEvent)>) -> io::Result<()> {
-    let mut poll = Poll::new()?;
+impl InputThread {
+    fn spawn(device: PhysicalDevice) -> io::Result<Self> {
+        // El Poll se crea AQUÍ, en el hilo que llama, para poder crear el Waker
+        // y quedárnoslo. Después el Poll se mueve al hilo nuevo.
+        let poll = Poll::new()?;
+        let waker = Waker::new(poll.registry(), STOP_TOKEN)?;
+
+        let (sender, receiver) = mpsc::channel();
+
+        let handle = std::thread::spawn(move || {
+            if let Err(e) = input_loop(poll, device, sender) {
+                eprintln!("El hilo de input terminó con error: {e}");
+            }
+        });
+
+        Ok(Self { receiver, waker, handle: Some(handle) })
+    }
+}
+
+impl Drop for InputThread {
+    fn drop(&mut self) {
+        // 1. Despertar el poll: verá STOP_TOKEN y saldrá del bucle
+        let _ = self.waker.wake();
+
+        // 2. Esperar a que el hilo termine de verdad (cierra sus Device al salir)
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn input_loop(mut poll: Poll, device: PhysicalDevice, tx: Sender<(usize, InputEvent)>) -> io::Result<()> {
     let mut events = Events::with_capacity(64);
 
     // 1. Monitor de udev ANTES de abrir los nodos, para no perder conexiones entre medias
@@ -274,7 +339,7 @@ fn input_loop(device: PhysicalDevice, tx: Sender<(usize, InputEvent)>) -> io::Re
 
     // 2. Abrir y registrar los nodos del aparato elegido
     let mut nodes: OpenNodes = HashMap::new();
-    let mut next_token = 1;
+    let mut next_token = FIRST_NODE_TOKEN;
 
     for node in &device.nodes {
         match Device::open(&node.path) {
@@ -288,10 +353,19 @@ fn input_loop(device: PhysicalDevice, tx: Sender<(usize, InputEvent)>) -> io::Re
         poll.poll(&mut events, None)?;
 
         for ev in events.iter() {
-            if ev.token() == UDEV_TOKEN {
-                handle_hotplug(&monitor, &poll, &mut nodes, &mut next_token, &device.id)?;
-            } else if !read_node(&mut nodes, ev.token(), &tx) {
-                return Ok(()); // el receptor se cerró: nadie escucha ya
+            match ev.token() {
+                // Nos piden cerrar (InputThread se destruyó)
+                STOP_TOKEN => return Ok(()),
+
+                // Se conectó o desconectó algo
+                UDEV_TOKEN => handle_hotplug(&monitor, &poll, &mut nodes, &mut next_token, &device.id)?,
+
+                // Un nodo tiene eventos
+                token => {
+                    if !read_node(&mut nodes, token, &tx) {
+                        return Ok(()); // el receptor se cerró: nadie escucha ya
+                    }
+                }
             }
         }
     }
