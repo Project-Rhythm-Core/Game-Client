@@ -19,6 +19,7 @@ symphonia = { version = "0.6.1", features = ["all"]}
 [target.'cfg(target_os = "linux")'.dependencies]
 evdev = "0.13.2"
 udev = "0.9.3"
+mio = { version = "1.2.6", features = ["os-poll", "os-ext"] }
 
 
 [profile.dev.package."*"]

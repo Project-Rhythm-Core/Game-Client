@@ -1,84 +1,106 @@
+use std::collections::HashMap;
+use std::io;
+use std::os::fd::AsRawFd;
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
 
-use evdev::{Device, EventSummary, KeyCode};
+use evdev::{Device, EventSummary, InputEvent, KeyCode};
+use mio::{unix::SourceFd, Events, Interest, Poll, Token};
+use udev::Enumerator;
 
 #[derive(Debug)]
 enum DeviceType {
     Keyboard,
     Mouse,
     Controller,
-    GenericInputDevice
+    GenericInputDevice,
+    Touchpad,
 }
+
+#[derive(Debug, Clone, Copy, Default)]
+struct UdevCaps {
+    keyboard: bool,
+    mouse: bool,
+    joystick: bool,
+    keys: bool,
+    touchpad: bool,
+    external: bool,
+}
+
+#[derive(Debug, PartialEq)]
+struct DeviceId {
+    bus: u16,   // 0x03 USB, 0x18 I2C, 0x11 PS/2...
+    vendor: u16,    // 0x04f3
+    product: u16,   // 0x30aa 
+    serial: Option<String>, // si el aparato tienen numero de seria (muchos no)
+}
+
+impl DeviceId {
+    fn from_evdev(d: &Device) -> Self {
+        let input_id = d.input_id();
+        Self {
+            bus: input_id.bus_type().0,
+            vendor: input_id.vendor(),
+            product: input_id.product(),
+            serial: d.unique_name()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from),
+        }
+    }
+}
+
 #[derive(Debug)]
-struct DeviceInfo {
+struct PhysicalDevice {
+    key: PathBuf,
+    id: DeviceId,
     name: String,
+    nodes: Vec<InputNode>,
+}
+
+#[derive(Debug)]
+struct InputNode {
     path: PathBuf,
     device_types: Vec<DeviceType>,
-    //attributes: Vec<(String, String)>,
-    //properties: Vec<(String, String)>,
+    is_candidate: bool,
 }
 
+
+/*
+    El objetivo de este bin es poder entender y establecer una forma clara de poder acceder a los dispositivos
+    y poder interactuar con ellos para lo que seria en futuro en conjunto con el sonido de una cancion en un engine
+*/
 fn main() {
 
-    // Detectar primero los dispositivos que sirvan para vsrg
-    let devices = detect_valid_devices();
-    println!("Dispositivos válidos detectados: {:#?}", devices);
+    // 1. Obtenemos una lista de dispositivos con los que el juego podria interactuar
+    let physical_devices = get_valid_physical_devices();
+    println!("Dispositivos válidos detectados: {:#?}", physical_devices);
 
-    let mut device = match devices.first() {
-        Some(d) => match Device::open(&d.path) {
-            Ok(dev) => dev,
-            Err(e) => {
-                eprintln!("Error al abrir el dispositivo: {}", e);
-                return;
-            }
-        },
-        None => {
-            eprintln!("No se encontraron dispositivos válidos.");
-            return;
-        }
-    };
-    
-    let input_listener = std::thread::spawn(move || {
-        loop {
-            for event in device.fetch_events().unwrap() {
-                match event.destructure() {
-                    EventSummary::Key(ev, key_type, 1) => {
-                        println!("Tecla {:?} presionada {:?}", key_type.code(), ev);
-                    },
-                    EventSummary::Key(ev, key_type, 0) => {
-                        println!("Tecla {:?} liberada {:?}", key_type.code(), ev);
-                    },
-                    _ => println!("Evento de otro tipo: {:?}", event),
-                }
-            }
-        }
-    });
+    // 2. Seleccionamos el dispositivo que queremos detectar los inputs
+    let device: PhysicalDevice =  select_device(physical_devices);
 
-    input_listener.join().unwrap();
-
+    // 3. Iniciamos el hilo para escuchar el dispositivo
+    handle_inputs(device);
 }
-fn detect_valid_devices() -> Vec<DeviceInfo> {
 
-    let mut devices: Vec<DeviceInfo> = Vec::new();
+fn get_valid_physical_devices() -> Vec<PhysicalDevice> {
+
+    let mut devices: Vec<PhysicalDevice> = Vec::new();
 
     // Linux detection
     #[cfg(target_os = "linux")] {
 
-        let mut enumerator = match udev::Enumerator::new() {
-            Ok(enumerator) => enumerator,
-            Err(e) => {
-                panic!("Error al crear el enumerador de dispositivos: {}", e);
-            }
-        };
-
-        enumerator.match_subsystem("input").expect("failed to match subsystem");
-        enumerator.match_sysname("event*").expect("failed to match sysname");
+        // Get udev enumerator to list all devices
+        let mut enumerator = get_udev_enum();        
 
         for dev in enumerator.scan_devices().expect("error sanning devices") {
-            let Some(path) = dev.devnode() else { continue };
 
-            let (name, has_typing_keys) = match Device::open(path) {
+            let Some(path) = dev.devnode() else { continue };
+            let udev_info = UdevCaps::from_device(&dev);
+
+            let (name, has_typing_keys, device_id) = match Device::open(path) {
                 Ok(d) => {
+                    let device_id = DeviceId::from_evdev(&d);
                     (
                         d.name().unwrap_or_else(|| "unknown").to_string(),
 
@@ -88,7 +110,9 @@ fn detect_valid_devices() -> Vec<DeviceInfo> {
                                 .chain(30..=38)
                                 .chain(44..=50)
                                 .any(|code| keys.contains(KeyCode::new(code)))
-                        })
+                        }),
+
+                        device_id
                     )
                 }
                 Err(_) => {
@@ -96,64 +120,283 @@ fn detect_valid_devices() -> Vec<DeviceInfo> {
                     continue;
                 }
             };
-
-            let is_keyboard = dev.property_value("ID_INPUT_KEYBOARD").is_some();
-            let is_mouse = dev.property_value("ID_INPUT_MOUSE").is_some();
-            let is_gamepad = dev.property_value("ID_INPUT_JOYSTICK").is_some();
-            let has_keys = dev.property_value("ID_INPUT_KEY").is_some();
-            let is_external = dev.property_value("ID_INTEGRATION").is_some_and(|v| v == "external");
-
-            let mut dev_types = Vec::new();
-
-            if is_keyboard && !is_mouse {
-                dev_types.push(DeviceType::Keyboard);
-            }
-
-            // if is_mouse {
-            //     dev_types.push(DeviceType::Mouse);
-            // }
-
-            if is_gamepad {
-                dev_types.push(DeviceType::Controller);
-            }
-
-            if has_keys && is_external && has_typing_keys && !is_mouse && !is_keyboard {
-                dev_types.push(DeviceType::GenericInputDevice);
-            }
-
-            if dev_types.is_empty() {
-                continue;
-            }
-
-            // let properties: Vec<(String, String)> = dev.
-            //     properties()
-            //     .map(|p| (
-            //             p.name().to_string_lossy().into_owned(),
-            //             p.value().to_string_lossy().into_owned(),
-            //         )
-            //     )
-            //     .collect();
-
-            // let attributes: Vec<(String, String)> = dev
-            //     .attributes()
-            //     .map(|a| (
-            //             a.name().to_string_lossy().into_owned(),
-            //             a.value().to_string_lossy().into_owned(),
-            //         )
-            //     )
-            //     .collect();
-
-            let device_info = DeviceInfo {
-                name: name,
+            
+            let node = InputNode {
                 path: path.to_path_buf(),
-                device_types: dev_types,
-                //properties: properties,
-                //attributes: attributes,
+                device_types: udev_info.device_types(has_typing_keys),
+                is_candidate: udev_info.is_candidate(),
             };
-        
-            devices.push(device_info);
+
+            let key = UdevCaps::physical_device_key(&dev);
+
+            match devices.iter_mut().find(|d| d.key == key) {
+                Some(existing) => existing.nodes.push(node),
+                None => devices.push(PhysicalDevice {
+                    key,
+                    id: device_id,
+                    name,
+                    nodes: vec![node],
+                }),
+            };
         }
     }
 
     devices
+}
+
+fn get_udev_enum() -> Enumerator {
+    match udev::Enumerator::new() {
+        Ok(mut enumerator) => {
+
+            match enumerator.match_subsystem("input") {
+                Ok(_) => (),
+                Err(err) => println!("failed to match subsystem: {}", err) 
+            };
+
+            match enumerator.match_sysname("event*") {
+                Ok(_) => (),
+                Err(err) => println!("failed to match sysname: {}", err)
+            };
+
+            enumerator
+        }
+        Err(err) => {
+            panic!("Error al crear el enumerador de dispositivos: {}", err);
+        }
+    }
+}
+
+impl UdevCaps {
+    fn from_device(dev: &udev::Device) -> Self {
+        let has = |prop: &str| dev.property_value(prop).is_some();
+        Self {
+            keyboard: has("ID_INPUT_KEYBOARD"),
+            mouse: has("ID_INPUT_MOUSE"),
+            joystick: has("ID_INPUT_JOYSTICK"),
+            keys: has("ID_INPUT_KEY"),
+            touchpad: has("ID_INPUT_TOUCHPAD"),
+            external: dev.property_value("ID_INTEGRATION").is_some_and(|v| v == "external"),  
+        }
+    }
+
+    fn is_candidate(&self) -> bool {
+        self.keyboard || self.joystick || (self.keys && self.external)
+    }
+
+    fn device_types(&self, has_typing_keys: bool) -> Vec<DeviceType> {
+        let mut types = Vec::new();
+
+        if self.keyboard && !self.mouse {
+            types.push(DeviceType::Keyboard);
+        }
+
+        if self.mouse || (self.mouse && self.keyboard) {
+            types.push(DeviceType::Mouse);
+        }
+
+        if self.joystick {
+            types.push(DeviceType::Controller);
+        }
+
+        if self.keys && self.external && has_typing_keys && !self.mouse && !self.keyboard {
+            types.push(DeviceType::GenericInputDevice);
+        }
+
+        if self.touchpad {
+            types.push(DeviceType::Touchpad);
+        }
+
+        types
+    }
+
+    fn physical_device_key(dev: &udev::Device) -> PathBuf {
+        if let Ok(Some(usb)) = dev.parent_with_subsystem_devtype("usb", "usb_device") {
+            return usb.syspath().to_path_buf();
+        }
+
+        if let Ok(Some(hid)) = dev.parent_with_subsystem("hid") {
+            return hid.syspath().to_path_buf();
+        }
+
+        dev.parent()
+            .and_then(|input| input.parent())
+            .map(|p| p.syspath().to_path_buf())
+            .unwrap_or_else(|| dev.syspath().to_path_buf())
+    }
+}
+
+fn handle_inputs(device: PhysicalDevice) {
+
+    // El hilo de input nos manda (id del nodo, evento) por este canal
+    let receiver = spawn_input_thread(device);
+
+    // Este bucle termina cuando el hilo de input se cierra
+    for (node, event) in receiver {
+        match event.destructure() {
+            EventSummary::Key(_, key, 1) => {
+                println!("[nodo {node}] {key:?} presionada @ {:?}", event.timestamp())
+            }
+            EventSummary::Key(_, key, 0) => println!("[nodo {node}] {key:?} liberada"),
+            _ => {} // SYN_REPORT, autorrepetición (valor 2), ejes... de momento se ignoran
+        }
+    }
+}
+
+// ─── Hilo de input: UN hilo con epoll para todos los nodos + hotplug ────────────
+
+/// Token reservado para el socket del monitor de udev. Los nodos usan del 1 en adelante.
+const UDEV_TOKEN: Token = Token(0);
+
+/// Nodos abiertos ahora mismo: token de mio → (ruta, dispositivo evdev)
+type OpenNodes = HashMap<Token, (PathBuf, Device)>;
+
+fn spawn_input_thread(device: PhysicalDevice) -> Receiver<(usize, InputEvent)> {
+    let (sender, receiver) = mpsc::channel();
+
+    std::thread::spawn(move || {
+        if let Err(e) = input_loop(device, sender) {
+            eprintln!("El hilo de input terminó con error: {e}");
+        }
+    });
+
+    receiver
+}
+
+fn input_loop(device: PhysicalDevice, tx: Sender<(usize, InputEvent)>) -> io::Result<()> {
+    let mut poll = Poll::new()?;
+    let mut events = Events::with_capacity(64);
+
+    // 1. Monitor de udev ANTES de abrir los nodos, para no perder conexiones entre medias
+    let monitor = udev::MonitorBuilder::new()?
+        .match_subsystem("input")?
+        .listen()?;
+    poll.registry().register(&mut SourceFd(&monitor.as_raw_fd()), UDEV_TOKEN, Interest::READABLE)?;
+
+    // 2. Abrir y registrar los nodos del aparato elegido
+    let mut nodes: OpenNodes = HashMap::new();
+    let mut next_token = 1;
+
+    for node in &device.nodes {
+        match Device::open(&node.path) {
+            Ok(dev) => register_node(&poll, &mut nodes, &mut next_token, node.path.clone(), dev)?,
+            Err(e) => eprintln!("No se pudo abrir {:?}: {e}", node.path),
+        }
+    }
+
+    // 3. Bucle principal: dormir hasta que algún fd tenga datos
+    loop {
+        poll.poll(&mut events, None)?;
+
+        for ev in events.iter() {
+            if ev.token() == UDEV_TOKEN {
+                handle_hotplug(&monitor, &poll, &mut nodes, &mut next_token, &device.id)?;
+            } else if !read_node(&mut nodes, ev.token(), &tx) {
+                return Ok(()); // el receptor se cerró: nadie escucha ya
+            }
+        }
+    }
+}
+
+/// Lee TODO lo pendiente de un nodo. Devuelve false si el receptor del canal ya no existe.
+fn read_node(nodes: &mut OpenNodes, token: Token, tx: &Sender<(usize, InputEvent)>) -> bool {
+    let Some((path, dev)) = nodes.get_mut(&token) else { return true };
+
+    // mio avisa por flanco (edge-triggered): solo avisa cuando LLEGAN datos nuevos,
+    // así que hay que vaciar el nodo hasta WouldBlock o los eventos se quedan atascados.
+    loop {
+        match dev.fetch_events() {
+            Ok(batch) => {
+                for event in batch {
+                    if tx.send((token.0, event)).is_err() {
+                        return false;
+                    }
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return true,
+            Err(e) => {
+                // ENODEV: se desenchufó
+                println!("Desconectado {path:?}: {e}");
+                break;
+            }
+        }
+    }
+
+    // Fuera del bucle: `path` y `dev` ya no se usan, así que podemos modificar `nodes`.
+    // Al soltar el Device se cierra su fd y epoll lo olvida solo.
+    nodes.remove(&token);
+    true
+}
+
+/// Procesa los avisos de conexión/desconexión que haya en el monitor de udev.
+fn handle_hotplug(
+    monitor: &udev::MonitorSocket,
+    poll: &Poll,
+    nodes: &mut OpenNodes,
+    next_token: &mut usize,
+    wanted: &DeviceId,
+) -> io::Result<()> {
+    // iter() vacía el socket hasta que no quedan avisos
+    for uevent in monitor.iter() {
+        if !uevent.sysname().to_string_lossy().starts_with("event") {
+            continue; // nos llega también el inputN padre; solo nos interesan los eventN
+        }
+        let Some(path) = uevent.devnode().map(|p| p.to_path_buf()) else { continue };
+
+        match uevent.event_type() {
+            udev::EventType::Add => {
+                // Solo nos interesa si es (otra vez) el aparato elegido
+                let Ok(dev) = Device::open(&path) else { continue };
+                if DeviceId::from_evdev(&dev) == *wanted {
+                    println!("Conectado {path:?}");
+                    register_node(poll, nodes, next_token, path, dev)?;
+                }
+            }
+            udev::EventType::Remove => {
+                let token = nodes.iter().find(|(_, (p, _))| *p == path).map(|(t, _)| *t);
+                if let Some(token) = token {
+                    println!("Desconectado {path:?}");
+                    nodes.remove(&token);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn register_node(
+    poll: &Poll,
+    nodes: &mut OpenNodes,
+    next_token: &mut usize,
+    path: PathBuf,
+    dev: Device,
+) -> io::Result<()> {
+    // Sin esto, fetch_events() se quedaría bloqueado y congelaría el bucle entero
+    dev.set_nonblocking(true)?;
+
+    let token = Token(*next_token);
+    *next_token += 1;
+
+    poll.registry().register(&mut SourceFd(&dev.as_raw_fd()), token, Interest::READABLE)?;
+    nodes.insert(token, (path, dev));
+    Ok(())
+}
+
+fn select_device(mut devices: Vec<PhysicalDevice>) -> PhysicalDevice {
+
+    println!("Select a physical device:");
+
+    for (ix, dev) in devices.iter().enumerate() {
+        println!("{}. {}", ix + 1, dev.name);
+    }
+
+    loop {
+        let mut input = String::new();
+        std::io::stdin().read_line(&mut input).expect("Error getting user input");
+
+        match input.trim().parse::<usize>() {
+            Ok(n) if n >= 1 && n <= devices.len() => return devices.swap_remove(n - 1),
+            _ => println!("Escribe un numero entre 1 y {}", devices.len()),
+        }
+    }
 }
